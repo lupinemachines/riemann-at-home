@@ -47,7 +47,7 @@ on:
         options: ["graph", "lake"]
         default: "graph"
       tuning:
-        description: "Graph build placement, space-separated: replicas=K (K huge-page tmpfs copies of the inputs per NUMA node), pin (jobs per NUMA node), nommap (Lean reads .oleans instead of mmap), jobs=N"
+        description: "Graph build placement, space-separated: replicas=K (K tmpfs copies of the inputs per NUMA node), pin (jobs per NUMA node), nommap (Lean reads .oleans instead of mmap), jobs=N"
         default: ""
 
 permissions:
@@ -144,7 +144,7 @@ jobs:
                   for i in $(seq 1 "$k"); do
                     r=/rah/n${n}r$i
                     sudo mkdir -p "$r"
-                    sudo mount -t tmpfs -o "size=700G,huge=always,mpol=bind:$n,uid=$(id -u),gid=$(id -g),mode=755" none "$r"
+                    sudo mount -t tmpfs -o "size=900G,huge=within_size,mpol=bind:$n,uid=$(id -u),gid=$(id -g),mode=755" none "$r"
                     reps="$reps${reps:+,}$r@$n"
                   done
                 done

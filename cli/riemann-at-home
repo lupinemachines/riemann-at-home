@@ -1770,7 +1770,9 @@ class GraphTuning:
         if not self.replicas:
             return
         olean = self.graph.paths(m)["olean"]
-        files = [f for f in olean.parent.glob(olean.stem + ".*") if f.is_file()]
+        ir = olean.with_suffix(".ir")       # what an importer reads (see ModuleGraph._fragment); not .ilean
+        files = [f for f in (olean, Path(f"{olean}.server"), Path(f"{olean}.private"), ir, Path(f"{ir}.sig"))
+                 if f.is_file()]
         for r in self.replicas:
             dst = r / olean.parent.relative_to("/")
             dst.mkdir(parents=True, exist_ok=True)

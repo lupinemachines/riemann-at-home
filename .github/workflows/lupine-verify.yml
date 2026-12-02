@@ -47,7 +47,7 @@ on:
         options: ["graph", "lake"]
         default: "graph"
       tuning:
-        description: "Graph build placement, space-separated: replicas=K (K tmpfs copies of the inputs per NUMA node), pin (jobs per NUMA node), nommap (Lean reads .oleans instead of mmap), jobs=N, weights=FILE (critical path first), hold=MIN"
+        description: "Graph build placement, space-separated: pack (imports served from a 2 MiB-page pack per NUMA node; hot=N, packmax=GiB), replicas=K (K tmpfs copies of the inputs per NUMA node), pin (jobs per NUMA node), nommap (Lean reads .oleans instead of mmap), jobs=N, weights=FILE (critical path first), hold=MIN"
         default: ""
 
 permissions:
@@ -129,7 +129,7 @@ jobs:
             python3 -I cli/riemann-at-home name "$DISPLAY_NAME"
           fi
 
-      - name: Graph tuning (replicas, pinning, no-mmap shim)
+      - name: Graph tuning (packs, replicas, pinning, shims)
         if: inputs.tuning != ''
         env:
           TUNING: ${{ inputs.tuning }}
@@ -169,6 +169,18 @@ jobs:
           EOF
                 gcc -O2 -shared -fPIC -o "$RUNNER_TEMP/nommap.so" "$RUNNER_TEMP/nommap.c" -ldl
                 spec="$spec preload=$RUNNER_TEMP/nommap.so" ;;
+              pack)
+                # one pack per NUMA node: the parts lean imports, at offset == load address, on 2 MiB pages
+                packs=""
+                for nd in /sys/devices/system/node/node[0-9]*; do
+                  n=${nd##*node}
+                  sudo mkdir -p /rah/pk$n
+                  sudo mount -t tmpfs -o "size=600G,huge=always,mpol=bind:$n,uid=$(id -u),gid=$(id -g),mode=755" none /rah/pk$n
+                  packs="$packs${packs:+,}/rah/pk$n@$n"
+                done
+                gcc -O2 -Wall -shared -fPIC -o "$RUNNER_TEMP/rah_pack.so" .github/lupine/rah_pack.c
+                spec="$spec pack=$packs shim=$RUNNER_TEMP/rah_pack.so" ;;
+              hot=*|packmax=*) spec="$spec $w" ;;
               jobs=*) spec="$spec $w" ;;
               weights=/*) spec="$spec $w" ;;
               weights=*) spec="$spec weights=$GITHUB_WORKSPACE/${w#weights=}" ;;

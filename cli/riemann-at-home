@@ -17,7 +17,8 @@
 
 Standard library only. Run with `python3 -I`. Contract: CONTRACT.md (format rah/build/1).
 """
-import argparse, base64, contextlib, getpass, heapq, io, math, gzip, hashlib, http.server, json, os, platform, re, shlex
+import argparse, base64, bisect, contextlib, getpass, heapq, io, math, gzip, hashlib, http.server, json, mmap, os
+import platform, re, shlex, struct
 import secrets, unicodedata, shutil, signal, socket, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1667,6 +1668,73 @@ def lake_lean_env(folder: Path) -> tuple:
     return ask("sh", "-c", "command -v lean"), ask("printenv", "LEAN_PATH").split(":")
 
 
+def fnv1a64(s: str) -> int:
+    h = 1469598103934665603
+    for c in s.encode():
+        h = ((h ^ c) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return h or 1
+
+
+class OleanPack:
+    """This fork only: .olean/.ir parts for rah_pack.so (.github/lupine/rah_pack.c), one pack per directory (each a
+    huge=always tmpfs bound to one NUMA node; the contents are the same). A pack is a sparse file holding every part
+    at file offset == the address its header asks lean to map it at, so the shim maps whole 2 MiB slots of it with
+    one page-table entry each instead of 512, and answers lean's open/fstat/read/mmap/close of a packed part without
+    a syscall. The index is an open-addressing table of (fnv1a64(path as lean opens it), address, size); a record
+    is complete before its key is written, and before any process that imports the part starts."""
+    ENTRIES = 1 << 22                     # 96 MiB; ~1M parts at most for the 17M build
+
+    def __init__(self, dirs: list):
+        self.fds, self.maps, self.lock = [], [], threading.Lock()
+        self.starts, self.ends, self.slots, self.parts = [], [], set(), 0
+        for d in dirs:
+            fd = os.open(d / "pack", os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+            os.ftruncate(fd, 1 << 47)
+            ix = os.open(d / "index", os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+            os.ftruncate(ix, self.ENTRIES * 24)
+            self.fds.append(fd)
+            self.maps.append(mmap.mmap(ix, self.ENTRIES * 24))
+            os.close(ix)
+
+    def gib(self) -> float:
+        """Memory each pack takes: one 2 MiB huge page per slot that holds a part."""
+        return len(self.slots) * 2 / 1024
+
+    def add(self, path: str) -> bool:
+        """Pack one part. False (lean then opens the file as usual) if it is not in the .olean format or its bytes
+        would overlap another packed part's."""
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return False
+        if len(data) < 88 or data[:5] != b"olean":
+            return False
+        base = struct.unpack_from("<Q", data, 80)[0]
+        end = base + len(data)
+        if base % 4096 or base < 1 << 21 or end > 1 << 47:
+            return False
+        with self.lock:
+            i = bisect.bisect_right(self.starts, base)
+            if (i and self.ends[i - 1] > base) or (i < len(self.starts) and self.starts[i] < end):
+                return False
+            self.starts.insert(i, base)
+            self.ends.insert(i, end)
+            self.slots.update(range(base >> 21, ((end - 1) >> 21) + 1))
+            self.parts += 1
+        for fd in self.fds:
+            os.pwrite(fd, data, base)
+        key, mask = fnv1a64(path), self.ENTRIES - 1
+        with self.lock:
+            for m in self.maps:
+                j = (key ^ (key >> 29)) & mask
+                while struct.unpack_from("<Q", m, j * 24)[0] not in (0, key):
+                    j = (j + 1) & mask
+                m[j * 24 + 8:j * 24 + 24] = struct.pack("<QQ", base, len(data))
+                m[j * 24:j * 24 + 8] = struct.pack("<Q", key)
+        return True
+
+
 class GraphTuning:
     """This fork only: optional placement of the graph build's lean processes, from RAH_GRAPH_TUNING (space-separated):
       replicas=/r1@0,/r2@1   tmpfs roots (the workflow mounts them, each bound to a NUMA node) holding byte-identical
@@ -1674,6 +1742,10 @@ class GraphTuning:
                              reads its imports from one replica, so far fewer processes share each page
       pin=1                  run each job on the CPUs of one NUMA node (a replica's node, else round-robin)
       preload=/x.so          LD_PRELOAD for lean (the no-mmap shim: Lean reads each .olean into its own memory)
+      pack=/p0@0,/p1@1       pack the parts lean imports (OleanPack) into these tmpfs folders, one per NUMA node, and
+      shim=/x/rah_pack.so    serve them to each job from its node's pack through this LD_PRELOAD shim: the core and
+      hot=N                  package parts, and an own module's once it is built if about N or more modules import it
+      packmax=G              (default 1000); own modules stop being packed once a pack holds G GiB (default 200)
       jobs=N                 lean processes at once (default: every CPU)
       weights=/x.json[.gz]   {module: seconds} from an earlier build: start the module with the longest chain of
                              work after it first (critical path first) instead of the newest ready one
@@ -1702,6 +1774,14 @@ class GraphTuning:
             if r:
                 root, _, node = r.partition("@")
                 self.slots.append((Path(root), nodes.get(int(node)) if node and kv.get("pin") else None))
+        self.pack, self.pack_dirs = None, []
+        if kv.get("pack"):
+            for p in kv["pack"].split(","):
+                root, _, node = p.partition("@")
+                self.pack_dirs.append(Path(root))
+                self.slots.append((None, nodes.get(int(node or 0)) if kv.get("pin") else None))
+            self.shim, self.hot = kv.get("shim") or "", int(kv.get("hot") or 1000)
+            self.packmax = float(kv.get("packmax") or 200)
         if not self.slots and kv.get("pin") and nodes:
             self.slots = [(None, c) for c in nodes.values()]
         self.running = [0] * len(self.slots)
@@ -1709,6 +1789,53 @@ class GraphTuning:
         self.replicas = [s[0] for s in self.slots if s[0] is not None]
         if self.replicas:
             self._populate()
+        if self.pack_dirs:
+            self._pack_inputs()
+
+    def _importers(self, samples: int = 800) -> dict:
+        """About how many own modules import each own module, directly or not (closures of a random sample)."""
+        g, own = self.graph, list(self.graph.own)
+        rnd = __import__("random").Random(1)
+        hits = {}
+        for m in rnd.sample(own, min(samples, len(own))):
+            seen, todo = set(), list(g.imports.get(m, ()))
+            while todo:
+                x = todo.pop()
+                if x not in seen and x in g.own:
+                    seen.add(x)
+                    todo.extend(g.imports.get(x, ()))
+            for x in seen:
+                hits[x] = hits.get(x, 0) + 1
+        scale = len(own) / min(samples, len(own))
+        return {x: c * scale for x, c in hits.items()}
+
+    def _parts(self, olean: Path) -> list:
+        ir = olean.with_suffix(".ir")
+        return [str(f) for f in (olean, Path(f"{olean}.server"), Path(f"{olean}.private"), ir, Path(f"{ir}.sig"))
+                if f.is_file()]
+
+    def _pack_inputs(self):
+        """The core's parts (lean finds them under its sysroot), every package module's, and any own module's
+        already built that is hot."""
+        t0, g = time.time(), self.graph
+        self.importers = self._importers()
+        self.pack = OleanPack(self.pack_dirs)
+        files = [os.path.join(r, f) for r, _, fs in os.walk(g.core) for f in fs
+                 if f.endswith((".olean", ".olean.server", ".olean.private", ".ir", ".ir.sig"))]
+        for m, v in g.ext.items():
+            files += self._parts(Path(v[0]))
+        for m in g.own:
+            o = g.paths(m)["olean"]
+            if self.importers.get(m, 0) >= self.hot and o.is_file():
+                files += self._parts(o)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(16) as ex:
+            packed = sum(ex.map(self.pack.add, files))
+        hot = sum(1 for v in self.importers.values() if v >= self.hot)
+        self.out.write(f"riemann-at-home: packed {packed:,} of {len(files):,} parts into {len(self.pack_dirs)} packs "
+                       f"({self.pack.gib():.0f} GiB each) in {time.time() - t0:.0f} s; {hot:,} own modules are hot "
+                       f"(about {self.hot}+ importers)\n")
+        self.out.flush()
 
     def _src_dirs(self):
         g = self.graph
@@ -1769,10 +1896,18 @@ class GraphTuning:
         if self.preload:
             env["LD_PRELOAD"] = self.preload
             env["GLIBC_TUNABLES"] = "glibc.malloc.hugetlb=1"   # Lean's .olean buffers on transparent huge pages
+        if self.pack is not None and i >= 0 and self.shim:
+            env["LD_PRELOAD"] = self.shim
+            env["RAH_PACK"] = str(self.pack_dirs[i] / "pack")
+            env["RAH_PACK_INDEX"] = str(self.pack_dirs[i] / "index")
         return env
 
     def publish(self, m: str):
-        """Copy a just-built module's artifacts (Foo.olean, Foo.olean.server, Foo.ir, ...) into every replica."""
+        """Copy a just-built module's artifacts (Foo.olean, Foo.olean.server, Foo.ir, ...) into every replica, and
+        pack them if the module is hot."""
+        if self.pack is not None and self.importers.get(m, 0) >= self.hot and self.pack.gib() < self.packmax:
+            for f in self._parts(self.graph.paths(m)["olean"]):
+                self.pack.add(f)
         if not self.replicas:
             return
         olean = self.graph.paths(m)["olean"]
@@ -1854,9 +1989,11 @@ def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda
             if left[u] == 0:
                 ready.append(u)
 
-    def work(m, p, slot=-1):
+    def work(m, p, slot=-1, scratch=None):
         log = p.stdout.read() if p.stdout else ""
         rc = p.wait()
+        if scratch is not None:
+            scratch.unlink(missing_ok=True)           # the replica's setup copy (~6 MB): lean has read it
         if rc == 0 and tune:
             tune.publish(m)                           # importers read it from their replica
         with cv:
@@ -1891,7 +2028,7 @@ def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda
                 setup = graph.setup_json(m, own_bits[m])
                 p["setup"].write_text(setup)                # as Lake writes it, always
                 slot = tune.pick() if tune else -1
-                cmd, penv = graph.command(m), env
+                cmd, penv, rs = graph.command(m), env, None
                 if tune:
                     if slot >= 0 and tune.slots[slot][0] is not None:   # the replica's copy of the same inputs
                         rs = tune.slots[slot][0] / p["setup"].relative_to("/")
@@ -1904,7 +2041,7 @@ def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda
                 if mode() == "gentle":
                     set_priority([proc.pid], "gentle")
                 running[m] = proc
-                threading.Thread(target=work, args=(m, proc, slot), daemon=True).start()
+                threading.Thread(target=work, args=(m, proc, slot, rs), daemon=True).start()
             if not running and (not ready or failed):
                 break
             cv.wait()

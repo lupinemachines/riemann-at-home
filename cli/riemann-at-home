@@ -1774,11 +1774,12 @@ class GraphTuning:
             if r:
                 root, _, node = r.partition("@")
                 self.slots.append((Path(root), nodes.get(int(node)) if node and kv.get("pin") else None))
-        self.pack, self.pack_dirs = None, []
+        self.pack, self.pack_dirs, self.pack_nodes = None, [], []
         if kv.get("pack"):
             for p in kv["pack"].split(","):
                 root, _, node = p.partition("@")
                 self.pack_dirs.append(Path(root))
+                self.pack_nodes.append(int(node or 0))
                 self.slots.append((None, nodes.get(int(node or 0)) if kv.get("pin") else None))
             self.shim, self.hot = kv.get("shim") or "", int(kv.get("hot") or 1000)
             self.packmax = float(kv.get("packmax") or 200)
@@ -1900,6 +1901,7 @@ class GraphTuning:
             env["LD_PRELOAD"] = self.shim
             env["RAH_PACK"] = str(self.pack_dirs[i] / "pack")
             env["RAH_PACK_INDEX"] = str(self.pack_dirs[i] / "index")
+            env["RAH_NUMA_NODE"] = str(self.pack_nodes[i])     # out of automatic NUMA balancing (see rah_pack.c)
         return env
 
     def publish(self, m: str):

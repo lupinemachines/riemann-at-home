@@ -227,6 +227,21 @@ int munmap(void *addr, size_t len) {
   return syscall(SYS_munmap, addr, len);
 }
 
+/* RAH_NUMA_NODE=n: prefer node n for this process's memory (it runs on that node's CPUs). Besides placing pages
+ * where the default local policy would, a policy of its own takes the process out of automatic NUMA balancing,
+ * which otherwise keeps unmapping its pages to sample accesses and migrating shared ones between the nodes. */
+__attribute__((constructor)) static void numa_prefer(void) {
+  const char *n = getenv("RAH_NUMA_NODE");
+  if (n && *n) {
+    int node = atoi(n);
+    unsigned long mask[16] = {0};
+    if (node >= 0 && node < 1024) {
+      mask[node / 64] = 1UL << (node % 64);
+      syscall(SYS_set_mempolicy, 1 /* MPOL_PREFERRED */, mask, 1024UL);
+    }
+  }
+}
+
 __attribute__((destructor)) static void stats(void) {
   const char *p = getenv("RAH_PACK_STATS");
   if (!p || !(n_served + n_kernel)) return;

@@ -17,7 +17,7 @@
 
 Standard library only. Run with `python3 -I`. Contract: CONTRACT.md (format rah/build/1).
 """
-import argparse, base64, contextlib, getpass, io, math, gzip, hashlib, http.server, json, os, platform, re, shlex
+import argparse, base64, contextlib, getpass, heapq, io, math, gzip, hashlib, http.server, json, os, platform, re, shlex
 import secrets, unicodedata, shutil, signal, socket, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1675,11 +1675,17 @@ class GraphTuning:
       pin=1                  run each job on the CPUs of one NUMA node (a replica's node, else round-robin)
       preload=/x.so          LD_PRELOAD for lean (the no-mmap shim: Lean reads each .olean into its own memory)
       jobs=N                 lean processes at once (default: every CPU)
+      weights=/x.json[.gz]   {module: seconds} from an earlier build: start the module with the longest chain of
+                             work after it first (critical path first) instead of the newest ready one
     The lean command, its flags and the files it reads are the same; only where those bytes sit in memory changes."""
 
     def __init__(self, spec: str, graph: "ModuleGraph", out):
         kv = dict(w.partition("=")[::2] for w in spec.split())
         self.jobs = int(kv["jobs"]) if kv.get("jobs") else None
+        self.weights = {}         # module -> seconds it took before (critical-path-first scheduling)
+        if kv.get("weights"):
+            wf = Path(kv["weights"])
+            self.weights = json.loads(gzip.decompress(wf.read_bytes()) if wf.suffix == ".gz" else wf.read_bytes())
         self.preload = kv.get("preload") or None
         allowed = os.sched_getaffinity(0)
         nodes = {}
@@ -1800,6 +1806,36 @@ def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda
     needed = {m: len(u) for m, u in users.items()}   # closures kept until every importer has used them
     own_bits, total, finished, failed = {}, len(graph.own), [0], []
     ready, running, cv = [m for m, n in left.items() if n == 0], {}, threading.Condition()
+    prio = None
+    if tune and tune.weights:
+        # bottom level: a module's own time plus the longest chain of its importers after it
+        mean = sum(tune.weights.values()) / max(1, len(tune.weights))
+        prio, order, state = {}, [], {}
+        for root in graph.own:                       # reverse topological order over the importer edges
+            stack = [(root, iter(users[root]))]
+            if root in state:
+                continue
+            state[root] = 1
+            while stack:
+                x, it = stack[-1]
+                nxt = next(it, None)
+                if nxt is None:
+                    stack.pop(); order.append(x)
+                elif nxt not in state:
+                    state[nxt] = 1; stack.append((nxt, iter(users[nxt])))
+        for x in order:
+            prio[x] = tune.weights.get(x, mean) + max((prio[u] for u in users[x]), default=0.0)
+        heap = [(-prio[m], m) for m in ready]
+        heapq.heapify(heap)
+        out.write(f"riemann-at-home: critical path first: longest chain {max(prio.values(), default=0) / 3600:.2f} h "
+                  f"of earlier build times\n")
+        out.flush()
+
+        class Ready:                                 # the same list operations, served longest-chain first
+            def __bool__(self): return bool(heap)
+            def append(self, m): heapq.heappush(heap, (-prio[m], m))
+            def pop(self): return heapq.heappop(heap)[1]
+        ready = Ready()
 
     def closure(m):
         own_bits[m] = graph.closure_bits(m, own_bits)

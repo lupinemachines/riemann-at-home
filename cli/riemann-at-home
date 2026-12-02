@@ -1667,10 +1667,128 @@ def lake_lean_env(folder: Path) -> tuple:
     return ask("sh", "-c", "command -v lean"), ask("printenv", "LEAN_PATH").split(":")
 
 
+class GraphTuning:
+    """This fork only: optional placement of the graph build's lean processes, from RAH_GRAPH_TUNING (space-separated):
+      replicas=/r1@0,/r2@1   tmpfs roots (the workflow mounts them, each bound to a NUMA node) holding byte-identical
+                             copies of the toolchain, every LEAN_PATH folder and each own .olean as it is built; a job
+                             reads its imports from one replica, so far fewer processes share each page
+      pin=1                  run each job on the CPUs of one NUMA node (a replica's node, else round-robin)
+      preload=/x.so          LD_PRELOAD for lean (the no-mmap shim: Lean reads each .olean into its own memory)
+      jobs=N                 lean processes at once (default: every CPU)
+    The lean command, its flags and the files it reads are the same; only where those bytes sit in memory changes."""
+
+    def __init__(self, spec: str, graph: "ModuleGraph", out):
+        kv = dict(w.partition("=")[::2] for w in spec.split())
+        self.jobs = int(kv["jobs"]) if kv.get("jobs") else None
+        self.preload = kv.get("preload") or None
+        allowed = os.sched_getaffinity(0)
+        nodes = {}
+        for d in sorted(Path("/sys/devices/system/node").glob("node[0-9]*")):
+            cpus = set()
+            for part in read(d / "cpulist").strip().split(","):
+                if part:
+                    a, _, b = part.partition("-")
+                    cpus |= set(range(int(a), int(b or a) + 1))
+            if cpus & allowed:
+                nodes[int(d.name[4:])] = sorted(cpus & allowed)
+        self.slots = []           # (replica root or None, cpu list or None)
+        for r in (kv.get("replicas") or "").split(","):
+            if r:
+                root, _, node = r.partition("@")
+                self.slots.append((Path(root), nodes.get(int(node)) if node and kv.get("pin") else None))
+        if not self.slots and kv.get("pin") and nodes:
+            self.slots = [(None, c) for c in nodes.values()]
+        self.running = [0] * len(self.slots)
+        self.graph, self.out = graph, out
+        self.replicas = [s[0] for s in self.slots if s[0] is not None]
+        if self.replicas:
+            self._populate()
+
+    def _src_dirs(self):
+        g = self.graph
+        tc = Path(g.lean).resolve().parent.parent
+        dirs = [tc] + [p.resolve() for p in g.lean_path if p.is_dir()]
+        return tc, sorted({d for d in dirs if not any(d != o and d.is_relative_to(o) for o in dirs)})
+
+    def _populate(self):
+        t0 = time.time()
+        tc, dirs = self._src_dirs()
+        procs = []
+        for r in self.replicas:
+            for d in dirs:
+                (r / d.relative_to("/")).parent.mkdir(parents=True, exist_ok=True)
+                procs.append(subprocess.Popen(["cp", "-a", "--no-preserve=ownership", str(d), str(r / d.relative_to("/").parent)]))
+        bad = [p for p in procs if p.wait() != 0]
+        if bad:
+            raise Fail("could not copy the build's inputs into the replicas")
+        self.tc = tc
+        self.out.write(f"riemann-at-home: {len(self.replicas)} replicas of {', '.join(map(str, dirs))} ready in "
+                       f"{time.time() - t0:.0f} s\n")
+        self.out.flush()
+
+    def jobs_for(self, default: int) -> int:
+        return self.jobs or default
+
+    def pick(self) -> int:
+        if not self.slots:
+            return -1
+        i = min(range(len(self.slots)), key=lambda k: self.running[k])
+        self.running[i] += 1
+        return i
+
+    def release(self, i: int):
+        if i >= 0:
+            self.running[i] -= 1
+
+    def rewrite(self, i: int, text: str) -> str:
+        """Paths in a setup JSON, pointed into replica i (every absolute path of an input lives there too)."""
+        r = self.slots[i][0] if i >= 0 else None
+        if r is None:
+            return text
+        return text.replace('"/', f'"{r}/')
+
+    def command(self, i: int, cmd: list) -> list:
+        r, cpus = self.slots[i] if i >= 0 else (None, None)
+        if r is not None:
+            cmd = [str(r) + str(Path(cmd[0]).resolve())] + cmd[1:]
+        if cpus:
+            cmd = ["taskset", "-c", ",".join(map(str, cpus))] + cmd
+        return cmd
+
+    def env(self, i: int, env: dict) -> dict:
+        r = self.slots[i][0] if i >= 0 else None
+        env = dict(env)
+        if r is not None:
+            env["LEAN_PATH"] = ":".join(str(r) + str(Path(p).resolve()) for p in self.graph.lean_path if p)
+        if self.preload:
+            env["LD_PRELOAD"] = self.preload
+            env["GLIBC_TUNABLES"] = "glibc.malloc.hugetlb=1"   # Lean's .olean buffers on transparent huge pages
+        return env
+
+    def publish(self, m: str):
+        """Copy a just-built module's artifacts (Foo.olean, Foo.olean.server, Foo.ir, ...) into every replica."""
+        if not self.replicas:
+            return
+        olean = self.graph.paths(m)["olean"]
+        files = [f for f in olean.parent.glob(olean.stem + ".*") if f.is_file()]
+        for r in self.replicas:
+            dst = r / olean.parent.relative_to("/")
+            dst.mkdir(parents=True, exist_ok=True)
+            for f in files:
+                shutil.copyfile(f, dst / (f.name + ".tmp"))
+                os.replace(dst / (f.name + ".tmp"), dst / f.name)
+
+
 def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda: "full") -> int:
     """Compile every own module not yet compiled, each as soon as its imports are, at most `jobs` at a time.
     Progress lines look like Lake's, so status, crash notes and build.log read them the same way."""
     env = {**lean_env(), "LEAN_PATH": ":".join(str(p) for p in graph.lean_path)}
+    tune = GraphTuning(os.environ.get("RAH_GRAPH_TUNING", ""), graph, out) if os.environ.get("RAH_GRAPH_TUNING") \
+        else None
+    if tune:
+        jobs = tune.jobs_for(jobs)
+        out.write(f"riemann-at-home: graph tuning {os.environ['RAH_GRAPH_TUNING']!r}, {jobs} at a time\n")
+        out.flush()
     users = {m: [] for m in graph.own}
     for m, deps in graph.imports.items():
         for d in deps:
@@ -1698,11 +1816,15 @@ def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda
             if left[u] == 0:
                 ready.append(u)
 
-    def work(m, p):
+    def work(m, p, slot=-1):
         log = p.stdout.read() if p.stdout else ""
         rc = p.wait()
+        if rc == 0 and tune:
+            tune.publish(m)                           # importers read it from their replica
         with cv:
             running.pop(m, None)
+            if tune:
+                tune.release(slot)
             if rc == 0:
                 graph.paths(m)["trace"].write_text(json.dumps({**GRAPH_TRACE, "tool": TOOL}) + "\n")
                 finished[0] += 1
@@ -1728,13 +1850,23 @@ def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda
                 p["olean"].parent.mkdir(parents=True, exist_ok=True)
                 p["c"].parent.mkdir(parents=True, exist_ok=True)
                 p["trace"].unlink(missing_ok=True)
-                p["setup"].write_text(graph.setup_json(m, own_bits[m]))
-                proc = subprocess.Popen(graph.command(m), env=env, cwd=graph.folder, stdin=subprocess.DEVNULL,
+                setup = graph.setup_json(m, own_bits[m])
+                p["setup"].write_text(setup)                # as Lake writes it, always
+                slot = tune.pick() if tune else -1
+                cmd, penv = graph.command(m), env
+                if tune:
+                    if slot >= 0 and tune.slots[slot][0] is not None:   # the replica's copy of the same inputs
+                        rs = tune.slots[slot][0] / p["setup"].relative_to("/")
+                        rs.parent.mkdir(parents=True, exist_ok=True)
+                        rs.write_text(tune.rewrite(slot, setup))
+                        cmd = [str(rs) if a == str(p["setup"]) else a for a in cmd]
+                    cmd, penv = tune.command(slot, cmd), tune.env(slot, env)
+                proc = subprocess.Popen(cmd, env=penv, cwd=graph.folder, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 if mode() == "gentle":
                     set_priority([proc.pid], "gentle")
                 running[m] = proc
-                threading.Thread(target=work, args=(m, proc), daemon=True).start()
+                threading.Thread(target=work, args=(m, proc, slot), daemon=True).start()
             if not running and (not ready or failed):
                 break
             cv.wait()

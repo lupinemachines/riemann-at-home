@@ -46,6 +46,9 @@ on:
         type: choice
         options: ["graph", "lake"]
         default: "graph"
+      tuning:
+        description: "Graph build placement, space-separated: replicas=K (K huge-page tmpfs copies of the inputs per NUMA node), pin (jobs per NUMA node), nommap (Lean reads .oleans instead of mmap), jobs=N"
+        default: ""
 
 permissions:
   contents: write   # the newest record goes to this repo's `records` branch (see publish.sh)
@@ -126,6 +129,54 @@ jobs:
             python3 -I cli/riemann-at-home name "$DISPLAY_NAME"
           fi
 
+      - name: Graph tuning (replicas, pinning, no-mmap shim)
+        if: inputs.tuning != ''
+        env:
+          TUNING: ${{ inputs.tuning }}
+        run: |
+          spec=""; reps=""
+          for w in $TUNING; do
+            case "$w" in
+              replicas=*)
+                k=${w#replicas=}
+                for nd in /sys/devices/system/node/node[0-9]*; do
+                  n=${nd##*node}
+                  for i in $(seq 1 "$k"); do
+                    r=/rah/n${n}r$i
+                    sudo mkdir -p "$r"
+                    sudo mount -t tmpfs -o "size=700G,huge=always,mpol=bind:$n,uid=$(id -u),gid=$(id -g),mode=755" none "$r"
+                    reps="$reps${reps:+,}$r@$n"
+                  done
+                done
+                spec="$spec replicas=$reps" ;;
+              pin) spec="$spec pin=1" ;;
+              nommap)
+                cat > "$RUNNER_TEMP/nommap.c" <<'EOF'
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <errno.h>
+          #include <sys/mman.h>
+          #include <sys/types.h>
+          /* Lean maps each .olean at its saved base address with MAP_FIXED_NOREPLACE; refusing that mapping makes it
+             take its own fallback: read the file into memory (malloc + read) and relocate. Nothing else changes. */
+          static void *(*real_mmap)(void *, size_t, int, int, int, off_t);
+          void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+            if (!real_mmap) real_mmap = dlsym(RTLD_NEXT, "mmap");
+            if (fd >= 0 && (flags & MAP_FIXED_NOREPLACE) && (flags & MAP_PRIVATE)) { errno = EEXIST; return MAP_FAILED; }
+            return real_mmap(addr, len, prot, flags, fd, off);
+          }
+          void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t off) { return mmap(addr, len, prot, flags, fd, off); }
+          EOF
+                gcc -O2 -shared -fPIC -o "$RUNNER_TEMP/nommap.so" "$RUNNER_TEMP/nommap.c" -ldl
+                spec="$spec preload=$RUNNER_TEMP/nommap.so" ;;
+              jobs=*) spec="$spec $w" ;;
+              *) echo "::error::unknown tuning word $w"; exit 1 ;;
+            esac
+          done
+          echo "RAH_GRAPH_TUNING=${spec# }" >> "$GITHUB_ENV"
+          echo "RAH_GRAPH_TUNING=${spec# }"
+          df -h /rah/* 2>/dev/null || true
+
       - name: Build
         env:
           BUDGET_MINUTES: ${{ inputs.budget_minutes }}
@@ -159,6 +210,23 @@ jobs:
             if [ $((tick % 10)) -eq 0 ]; then
               echo "--- $(date -u +%FT%TZ)"
               rah status || true
+              # CPU split since the last print: how much of it went to the kernel (page faults) instead of Lean
+              u=$(awk '/^user_usec/ {print $2}' /sys/fs/cgroup/cpu.stat); k=$(awk '/^system_usec/ {print $2}' /sys/fs/cgroup/cpu.stat)
+              if [ -n "${pu:-}" ]; then
+                du=$(( (u - pu) / 1000000 )); dk=$(( (k - pk) / 1000000 )); win=$(( $(date +%s) - pt ))
+                echo "cpu: $(( (du + dk) / (win > 0 ? win : 1) )) cores busy, user ${du}s, kernel ${dk}s ($(( 100 * dk / (du + dk + 1) ))% kernel)"
+              fi
+              pu=$u; pk=$k; pt=$(date +%s)
+              for lp in $(pgrep -x lean | head -3); do
+                echo "lean $lp: $(python3 -I -c 'import sys
+          n = b = 0
+          for l in open(f"/proc/{sys.argv[1]}/maps"):
+              if ".olean" in l:
+                  a, z = l.split()[0].split("-"); n += 1; b += int(z, 16) - int(a, 16)
+          print(f"{n} .olean mappings, {b / 2**30:.1f} GiB")' "$lp" 2>/dev/null) $(grep -E 'VmRSS|RssAnon|RssFile|RssShmem' /proc/$lp/status 2>/dev/null | tr -s ' \n' ' ')"
+              done
+              free -g | sed -n 2p
+              tail -1 "$HOME/.riemann-at-home/logs/samples.txt" 2>/dev/null || true
             fi
             if [ $((tick % 20)) -eq 0 ]; then .github/workflows/publish.sh || true; fi
           done

@@ -41,6 +41,11 @@ on:
       lean_threads:
         description: "Optional cap on parallel Lean jobs (LEAN_NUM_THREADS), if memory runs out; empty = all cores"
         default: ""
+      engine:
+        description: "graph = build --ninja (one dependency graph, much faster on many cores); lake = the official lake build"
+        type: choice
+        options: ["graph", "lake"]
+        default: "graph"
 
 permissions:
   contents: write   # the newest record goes to this repo's `records` branch (see publish.sh)
@@ -121,6 +126,7 @@ jobs:
           BUDGET_MINUTES: ${{ inputs.budget_minutes }}
           REPO_TOKEN: ${{ github.token }}
           LEAN_THREADS: ${{ inputs.lean_threads }}
+          ENGINE: ${{ inputs.engine }}
         run: |
           rah() { python3 -I cli/riemann-at-home "$@"; }
           # A build is running while its supervisor's pid file names a live process (17M, then 300K).
@@ -131,7 +137,7 @@ jobs:
             return 1
           }
           if [ -n "$LEAN_THREADS" ]; then export LEAN_NUM_THREADS="$LEAN_THREADS"; fi
-          rah build --full
+          if [ "$ENGINE" = graph ]; then rah build --full --ninja; else rah build --full --lake; fi
           deadline=$(( $(date +%s) + BUDGET_MINUTES * 60 ))
           idle=0; tick=0
           # Two quiet checks in a row end the wait: with "both", the 17M build starts by itself after 300K.

@@ -170,6 +170,7 @@ jobs:
                 gcc -O2 -shared -fPIC -o "$RUNNER_TEMP/nommap.so" "$RUNNER_TEMP/nommap.c" -ldl
                 spec="$spec preload=$RUNNER_TEMP/nommap.so" ;;
               jobs=*) spec="$spec $w" ;;
+              hold=*) echo "RAH_HOLD_MINUTES=${w#hold=}" >> "$GITHUB_ENV" ;;
               *) echo "::error::unknown tuning word $w"; exit 1 ;;
             esac
           done
@@ -230,6 +231,13 @@ jobs:
             fi
             if [ $((tick % 20)) -eq 0 ]; then .github/workflows/publish.sh || true; fi
           done
+
+      # Tuning experiments: keep the runner (and its partial build) up for a while, to measure on an idle machine.
+      - name: Hold the runner
+        if: always() && env.RAH_HOLD_MINUTES != ''
+        run: |
+          python3 -I cli/riemann-at-home stop --proof 17m || true
+          echo "holding for $RAH_HOLD_MINUTES minutes"; sleep $((RAH_HOLD_MINUTES * 60))
 
       - name: Export (Level 2)
         if: inputs.export

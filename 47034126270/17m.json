@@ -13,14 +13,36 @@
     "cores": 128
   },
   "started": "2026-12-03T04:21:58Z",
-  "recorded": "2026-12-03T08:27:04Z",
-  "busy_seconds": 14706,
-  "modules_compiled": 175176,
-  "bitmap_b64": "H4sIAAAAAAACA+3RMQ4AEBAEQD/3VM9QCKdS0RLFTLW5arMXAQAAAAAAAAAAAAAAAPDY+KRH3y7Fcy6rkVfMzRwAAAAAAADAJcMEnKQJkFa1I4tVAAA=",
-  "olean_digest": "0dd2fca4a5218eb88647b5fb526be1a164a5dc8fb6a9aac6112d19c60b652968",
+  "recorded": "2026-12-03T08:42:37Z",
+  "busy_seconds": 15569,
+  "modules_compiled": 175182,
+  "bitmap_b64": "H4sIAAAAAAACA+3QBwEAAAQAMP07OwUkYIuwbgAAAAAAAAAAAAAAAICnUgEAAAAAAADASaWATQzhlDupi1UAAA==",
+  "olean_digest": "7c14a78fc69d2a89fad642abe683cf80710a3737321469ca30020a1a13ebd2e4",
   "whole_proof": false,
   "axioms": null,
-  "final": false,
+  "final": true,
   "display_name": "lupine.sh",
+  "crashes": [
+    {
+      "module": "Development.AutomorphicArithmetic.CharacterBoxes.MainConclusion",
+      "code": 1,
+      "at": "2026-12-03T08:27:44Z"
+    },
+    {
+      "module": "Development.AutomorphicArithmetic.CharacterBoxes.MainConclusion",
+      "code": 1,
+      "at": "2026-12-03T08:32:25Z"
+    },
+    {
+      "module": "Development.AutomorphicArithmetic.CharacterBoxes.MainConclusion",
+      "code": 1,
+      "at": "2026-12-03T08:36:56Z"
+    },
+    {
+      "module": "Development.AutomorphicArithmetic.CharacterBoxes.MainConclusion",
+      "code": 1,
+      "at": "2026-12-03T08:41:27Z"
+    }
+  ],
   "build_engine": "graph"
 }

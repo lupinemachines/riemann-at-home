@@ -13,7 +13,7 @@
     "cores": 128
   },
   "started": "2026-12-03T09:05:57Z",
-  "recorded": "2026-12-03T15:56:44Z",
+  "recorded": "2026-12-03T16:30:56Z",
   "busy_seconds": 14983,
   "modules_compiled": 175187,
   "bitmap_b64": "H4sIAAAAAAACA+3BMQ0AAAACoNP+ibWHA1oAAAAAAAAAAAAAAAAAAAAAAAAAAIB3GZLmPp+LVQAA",
@@ -44,6 +44,12 @@
       "version": "con-leche f619b39396be",
       "result": "accept",
       "seconds": 237
+    },
+    {
+      "name": "nanoda",
+      "version": "nanoda 7aa17cf6d5ac",
+      "result": "accept",
+      "seconds": 1998
     }
   ],
   "build_engine": "graph"

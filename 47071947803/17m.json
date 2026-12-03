@@ -13,7 +13,7 @@
     "cores": 128
   },
   "started": "2026-12-03T09:05:57Z",
-  "recorded": "2026-12-03T14:30:54Z",
+  "recorded": "2026-12-03T15:56:44Z",
   "busy_seconds": 14983,
   "modules_compiled": 175187,
   "bitmap_b64": "H4sIAAAAAAACA+3BMQ0AAAACoNP+ibWHA1oAAAAAAAAAAAAAAAAAAAAAAAAAAIB3GZLmPp+LVQAA",
@@ -38,5 +38,13 @@
   "export_bytes": 61570595788,
   "export_exporter": "lean4export v4.33.0",
   "export_fast_exit": true,
+  "checkers": [
+    {
+      "name": "con-leche",
+      "version": "con-leche f619b39396be",
+      "result": "accept",
+      "seconds": 237
+    }
+  ],
   "build_engine": "graph"
 }

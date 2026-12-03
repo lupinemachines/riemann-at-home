@@ -1794,6 +1794,9 @@ class GraphTuning:
             self.slots = [(None, c) for c in nodes.values()]
         self.running = [0] * len(self.slots)
         self.graph, self.out = graph, out
+        self.packed = 0           # bit set over graph.index: modules whose parts are all in the pack
+        self.uncovered = 0        # jobs that mapped the pack part by part (see cover_ok)
+        self.max_maps = int(read(Path("/proc/sys/vm/max_map_count")).strip() or 65530)
         self.replicas = [s[0] for s in self.slots if s[0] is not None]
         if self.replicas:
             self._populate()
@@ -1830,15 +1833,17 @@ class GraphTuning:
         self.pack = OleanPack(self.pack_dirs)
         files = [os.path.join(r, f) for r, _, fs in os.walk(g.core) for f in fs
                  if f.endswith((".olean", ".olean.server", ".olean.private", ".ir", ".ir.sig"))]
-        for m, v in g.ext.items():
-            files += self._parts(Path(v[0]))
+        mods = {m: self._parts(Path(v[0])) for m, v in g.ext.items()}
         for m in g.own:
             o = g.paths(m)["olean"]
             if self.importers.get(m, 0) >= self.hot and o.is_file():
-                files += self._parts(o)
+                mods[m] = self._parts(o)
+        files += [f for fs in mods.values() for f in fs]
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(16) as ex:
-            packed = sum(ex.map(self.pack.add, files))
+            ok = dict(zip(files, ex.map(self.pack.add, files)))
+        packed = sum(ok.values())
+        self.packed = sum(1 << g.index(m) for m, fs in mods.items() if all(ok[f] for f in fs))
         hot = sum(1 for v in self.importers.values() if v >= self.hot)
         self.out.write(f"riemann-at-home: packed {packed:,} of {len(files):,} parts into {len(self.pack_dirs)} packs "
                        f"({self.pack.gib():.0f} GiB each) in {time.time() - t0:.0f} s; {hot:,} own modules are hot "
@@ -1896,7 +1901,20 @@ class GraphTuning:
             cmd = ["taskset", "-c", ",".join(map(str, cpus))] + cmd
         return cmd
 
-    def env(self, i: int, env: dict) -> dict:
+    def cover_ok(self, closure: int) -> bool:
+        """May a job importing these modules (a closure bit set) map its whole pack at once (RAH_PACK_COVER)? Each
+        import that is not in the pack then takes two mappings (its own and the split it makes in the pack's) instead
+        of one, and a process may hold only vm.max_map_count of them: the 17M's last modules import ~130K unpacked
+        ones against 262,144 on a Lupine runner. Such jobs map the pack part by part (one mapping per part, as lean
+        itself would map the files)."""
+        if self.pack is None:
+            return False
+        ok = 2 * (closure & ~self.packed).bit_count() < self.max_maps * 3 // 4
+        if not ok:
+            self.uncovered += 1
+        return ok
+
+    def env(self, i: int, env: dict, cover: bool = True) -> dict:
         r = self.slots[i][0] if i >= 0 else None
         env = dict(env)
         if r is not None:
@@ -1909,18 +1927,19 @@ class GraphTuning:
             env["RAH_PACK"] = str(self.pack_dirs[i] / "pack")
             env["RAH_PACK_INDEX"] = str(self.pack_dirs[i] / "index")
             env["RAH_NUMA_NODE"] = str(self.pack_nodes[i])     # out of automatic NUMA balancing (see rah_pack.c)
-            env["RAH_PACK_SLOTS"] = str(self.pack_dirs[i] / "slots")
-            env["RAH_PACK_COVER"] = "1"                         # a few mappings of the pack per process, not ~20K
+            if cover:
+                env["RAH_PACK_SLOTS"] = str(self.pack_dirs[i] / "slots")
+                env["RAH_PACK_COVER"] = "1"                     # a few mappings of the pack per process, not ~20K
         return env
 
-    def publish(self, m: str):
+    def publish(self, m: str) -> bool:
         """Copy a just-built module's artifacts (Foo.olean, Foo.olean.server, Foo.ir, ...) into every replica, and
-        pack them if the module is hot."""
+        pack them if the module is hot. True if its parts are all in the pack now."""
+        packed = False
         if self.pack is not None and self.importers.get(m, 0) >= self.hot and self.pack.gib() < self.packmax:
-            for f in self._parts(self.graph.paths(m)["olean"]):
-                self.pack.add(f)
+            packed = all([self.pack.add(f) for f in self._parts(self.graph.paths(m)["olean"])])
         if not self.replicas:
-            return
+            return packed
         olean = self.graph.paths(m)["olean"]
         ir = olean.with_suffix(".ir")       # what an importer reads (see ModuleGraph._fragment); not .ilean
         files = [f for f in (olean, Path(f"{olean}.server"), Path(f"{olean}.private"), ir, Path(f"{ir}.sig"))
@@ -1931,6 +1950,7 @@ class GraphTuning:
             for f in files:
                 shutil.copyfile(f, dst / (f.name + ".tmp"))
                 os.replace(dst / (f.name + ".tmp"), dst / f.name)
+        return packed
 
 
 def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda: "full") -> int:
@@ -2003,14 +2023,26 @@ def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda
     def work(m, p, slot=-1, scratch=None):
         log = p.stdout.read() if p.stdout else ""
         rc = p.wait()
+        if rc != 0 and tune:
+            # The tuning only changes where lean's input bytes sit (see GraphTuning); if lean fails under it, build
+            # the module once more without any of it before calling it a failure.
+            last = log.strip().splitlines()[-1][:300] if log.strip() else ""
+            with cv:
+                out.write(f"riemann-at-home: {m} failed under the graph tuning (Lean exit code {rc}): {last}; "
+                          f"building it again without the tuning\n")
+                out.flush()
+            r = subprocess.run(graph.command(m), env=env, cwd=graph.folder, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            log, rc = r.stdout, r.returncode
         if scratch is not None:
             scratch.unlink(missing_ok=True)           # the replica's setup copy (~6 MB): lean has read it
-        if rc == 0 and tune:
-            tune.publish(m)                           # importers read it from their replica
+        packed = rc == 0 and tune is not None and tune.publish(m)   # importers read it from their replica or pack
         with cv:
             running.pop(m, None)
             if tune:
                 tune.release(slot)
+            if packed:
+                tune.packed |= 1 << graph.index(m)    # under the lock: graph.index may add a name
             if rc == 0:
                 graph.paths(m)["trace"].write_text(json.dumps({**GRAPH_TRACE, "tool": TOOL}) + "\n")
                 finished[0] += 1
@@ -2046,7 +2078,7 @@ def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda
                         rs.parent.mkdir(parents=True, exist_ok=True)
                         rs.write_text(tune.rewrite(slot, setup))
                         cmd = [str(rs) if a == str(p["setup"]) else a for a in cmd]
-                    cmd, penv = tune.command(slot, cmd), tune.env(slot, env)
+                    cmd, penv = tune.command(slot, cmd), tune.env(slot, env, tune.cover_ok(own_bits[m]))
                 proc = subprocess.Popen(cmd, env=penv, cwd=graph.folder, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 if mode() == "gentle":
@@ -2056,6 +2088,9 @@ def run_graph(graph: ModuleGraph, jobs: int, out, done_already: set, mode=lambda
             if not running and (not ready or failed):
                 break
             cv.wait()
+    if tune and tune.uncovered:
+        out.write(f"riemann-at-home: {tune.uncovered:,} jobs mapped the pack part by part (too many unpacked imports "
+                  f"for one mapping under vm.max_map_count {tune.max_maps:,})\n")
     if failed or finished[0] < total:
         out.write(f"riemann-at-home: graph build stopped with {finished[0]:,} of {total:,} modules compiled"
                   + (f"; failed: {', '.join(failed[:5])}" if failed else "") + "\n")

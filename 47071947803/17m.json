@@ -13,7 +13,7 @@
     "cores": 128
   },
   "started": "2026-12-03T09:05:57Z",
-  "recorded": "2026-12-03T16:30:56Z",
+  "recorded": "2026-12-03T16:31:03Z",
   "busy_seconds": 14983,
   "modules_compiled": 175187,
   "bitmap_b64": "H4sIAAAAAAACA+3BMQ0AAAACoNP+ibWHA1oAAAAAAAAAAAAAAAAAAAAAAAAAAIB3GZLmPp+LVQAA",
@@ -24,7 +24,7 @@
     "Classical.choice",
     "Quot.sound"
   ],
-  "final": false,
+  "final": true,
   "display_name": "lupine.sh",
   "sign_statement": true,
   "export_progress": {

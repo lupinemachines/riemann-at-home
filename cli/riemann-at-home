@@ -1685,7 +1685,7 @@ class OleanPack:
     ENTRIES = 1 << 22                     # 96 MiB; ~1M parts at most for the 17M build
 
     def __init__(self, dirs: list):
-        self.fds, self.maps, self.lock = [], [], threading.Lock()
+        self.fds, self.maps, self.slotmaps, self.lock = [], [], [], threading.Lock()
         self.starts, self.ends, self.slots, self.parts = [], [], set(), 0
         for d in dirs:
             fd = os.open(d / "pack", os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
@@ -1695,6 +1695,10 @@ class OleanPack:
             self.fds.append(fd)
             self.maps.append(mmap.mmap(ix, self.ENTRIES * 24))
             os.close(ix)
+            sl = os.open(d / "slots", os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)   # a bit per 2 MiB slot in use
+            os.ftruncate(sl, 1 << 23)
+            self.slotmaps.append(mmap.mmap(sl, 1 << 23))
+            os.close(sl)
 
     def gib(self) -> float:
         """Memory each pack takes: one 2 MiB huge page per slot that holds a part."""
@@ -1722,6 +1726,9 @@ class OleanPack:
             self.ends.insert(i, end)
             self.slots.update(range(base >> 21, ((end - 1) >> 21) + 1))
             self.parts += 1
+            for sm in self.slotmaps:
+                for q in range(base >> 21, ((end - 1) >> 21) + 1):
+                    sm[q >> 3] |= 1 << (q & 7)
         for fd in self.fds:
             os.pwrite(fd, data, base)
         key, mask = fnv1a64(path), self.ENTRIES - 1
@@ -1902,6 +1909,8 @@ class GraphTuning:
             env["RAH_PACK"] = str(self.pack_dirs[i] / "pack")
             env["RAH_PACK_INDEX"] = str(self.pack_dirs[i] / "index")
             env["RAH_NUMA_NODE"] = str(self.pack_nodes[i])     # out of automatic NUMA balancing (see rah_pack.c)
+            env["RAH_PACK_SLOTS"] = str(self.pack_dirs[i] / "slots")
+            env["RAH_PACK_COVER"] = "1"                         # a few mappings of the pack per process, not ~20K
         return env
 
     def publish(self, m: str):

@@ -40,7 +40,83 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static long n_served, n_kernel, n_maps;
 
+/* RAH_PACK_COVER=1: map the pack over (nearly) the whole range part addresses fall in, with a handful of mappings
+ * made once, instead of a mapping per part. Every part lean opens is then mapped already; the pack file's tree of
+ * mappings (which every job on the node shares, and which each mmap, munmap and exit takes for writing) gets a few
+ * entries per process instead of ~20K. Left out: the room below the libraries where the kernel puts the process's
+ * own mappings, and room after the executable for its heap. A file lean maps itself at an address inside the cover
+ * replaces the pack there (MAP_FIXED) unless the pack holds bytes in that 2 MiB slot (RAH_PACK_SLOTS: a bit per
+ * slot, set by the build before the part's index record): then it gets EEXIST, as for any address in use, and
+ * lean reads that file instead of mapping it. */
+#define COVER_LO SLOT
+#define COVER_HI (0x7f0000000000UL + SLOT) /* lean puts every header's address below 0x7f0000000000 */
+#define TOP_ROOM (1UL << 40)
+#define BRK_ROOM (64UL << 30)
+#define MAXCOV 64
+static uint64_t cov_lo[MAXCOV], cov_hi[MAXCOV];
+static int ncov;
+static const uint8_t *used; /* slots the pack holds bytes in */
+static uint8_t *repl;       /* slots of the cover where a file of lean's replaced the pack */
+
 static long sys_mmap(void *a, size_t l, int p, int f, int fd, off_t o) { return syscall(SYS_mmap, a, l, p, f, fd, o); }
+
+static int in_cover(uint64_t a, uint64_t e) {
+  for (int i = 0; i < ncov; i++)
+    if (a >= cov_lo[i] && e <= cov_hi[i]) return 1;
+  return 0;
+}
+static int touches_cover(uint64_t a, uint64_t e) {
+  for (int i = 0; i < ncov; i++)
+    if (a < cov_hi[i] && e > cov_lo[i]) return 1;
+  return 0;
+}
+
+static uint64_t hex(const char **p) {
+  uint64_t v = 0;
+  for (;; (*p)++) {
+    char c = **p;
+    int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+    if (d < 0) return v;
+    v = v * 16 + d;
+  }
+}
+
+static void cover(void) {
+  static char buf[1 << 20];
+  static uint64_t xs[4096], xe[4096]; /* ranges kept out of the cover */
+  int fd = syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC), nx = 0;
+  if (fd < 0) return;
+  size_t n = 0;
+  long r;
+  while (n < sizeof buf - 1 && (r = syscall(SYS_read, fd, buf + n, sizeof buf - 1 - n)) > 0) n += r;
+  syscall(SYS_close, fd);
+  buf[n] = 0;
+  uint64_t top = COVER_HI;
+  for (const char *l = buf; *l && nx < 4096;) {
+    uint64_t a = hex(&l);
+    if (*l++ != '-') break;
+    uint64_t e = hex(&l);
+    if (a >= 0x700000000000UL) { if (a < top + TOP_ROOM) top = a > TOP_ROOM ? a - TOP_ROOM : 0; }
+    else { xs[nx] = a > SLOT ? a - SLOT : 0; xe[nx++] = e + BRK_ROOM; }
+    while (*l && *l != '\n') l++;
+    if (*l) l++;
+  }
+  if (top > COVER_HI) top = COVER_HI;
+  /* the gaps of [COVER_LO, top) between the kept-out ranges, 2 MiB-aligned inward, 1 GiB or more */
+  for (uint64_t a = COVER_LO; a < top && ncov < MAXCOV;) {
+    uint64_t e = top;
+    for (int i = 0; i < nx; i++)
+      if (xe[i] > a && xs[i] < e) { if (xs[i] <= a) { a = xe[i]; e = top; i = -1; } else e = xs[i]; }
+    if (a >= top) break;
+    uint64_t s = (a + SLOT - 1) & ~(SLOT - 1), t = e & ~(SLOT - 1);
+    if (t > s && t - s >= (1UL << 30)) {
+      long m = sys_mmap((void *)s, t - s, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED_NOREPLACE | MAP_NORESERVE, pack_fd, s);
+      if (m == (long)s) { cov_lo[ncov] = s; cov_hi[ncov++] = t; }
+      else if (m != -1) syscall(SYS_munmap, m, t - s);
+    }
+    a = e;
+  }
+}
 
 static void init(void) {
   const char *p = getenv("RAH_PACK"), *ix = getenv("RAH_PACK_INDEX");
@@ -59,6 +135,17 @@ static void init(void) {
   tab = (const ent_t *)t;
   mapped = (uint8_t *)b;
   pack_fd = syscall(SYS_openat, AT_FDCWD, p, O_RDONLY | O_CLOEXEC);
+  const char *sl = getenv("RAH_PACK_SLOTS"), *cv = getenv("RAH_PACK_COVER");
+  if (pack_fd < 0 || !sl || !cv || *cv != '1') return;
+  fd = syscall(SYS_openat, AT_FDCWD, sl, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  long u = -1, rp = sys_mmap(NULL, 1UL << 23, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (syscall(SYS_fstat, fd, &st) == 0 && st.st_size == (1L << 23)) u = sys_mmap(NULL, 1UL << 23, PROT_READ, MAP_SHARED, fd, 0);
+  syscall(SYS_close, fd);
+  if (u == -1 || rp == -1) return;
+  used = (const uint8_t *)u;
+  repl = (uint8_t *)rp;
+  cover();
 }
 
 static uint64_t fnv(const char *s) {
@@ -82,7 +169,12 @@ static int is_part(const char *p) {
                          ends(p, n, ".ir") || ends(p, n, ".ir.sig"));
 }
 
-static int bit(uint64_t k) { return mapped[k >> 3] >> (k & 7) & 1; }
+static int bit(uint64_t k) { return (mapped[k >> 3] >> (k & 7) & 1) || in_cover(k * SLOT, (k + 1) * SLOT); }
+static int any(const uint8_t *m, uint64_t a, uint64_t e) {
+  for (uint64_t k = a / SLOT; k <= (e - 1) / SLOT; k++)
+    if (m[k >> 3] >> (k & 7) & 1) return 1;
+  return 0;
+}
 
 /* Map the pack's 2 MiB slots covering [a, a+len) that are not mapped yet; 1 when all of them are. */
 static int map_slots(uint64_t a, size_t len) {
@@ -206,6 +298,17 @@ int __fxstat64(int ver, int fd, struct stat64 *st) { (void)ver; return fstat(fd,
 
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
   fake_t *f = fake(fd);
+  uint64_t a = (uint64_t)addr, e = a + len;
+  if (!f && ncov && len && (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && touches_cover(a, e)) {
+    /* inside the cover: in use only where the pack holds bytes or another file of lean's is mapped already */
+    pthread_mutex_lock(&mu);
+    long r = -1;
+    if (!(flags & MAP_FIXED) && (!in_cover(a, e) || any(used, a, e) || any(repl, a, e))) errno = EEXIST;
+    else if ((r = sys_mmap(addr, len, prot, (flags & ~MAP_FIXED_NOREPLACE) | MAP_FIXED, fd, off)) != -1)
+      for (uint64_t k = a / SLOT; k <= (e - 1) / SLOT; k++) repl[k >> 3] |= 1 << (k & 7);
+    pthread_mutex_unlock(&mu);
+    return (void *)r;
+  }
   if (!f) return (void *)sys_mmap(addr, len, prot, flags, fd, off);
   /* the slots are mapped already: lean's own call, at the part's address, needs nothing more */
   if ((uint64_t)addr == f->e->base && len == f->e->size && off == 0 && (flags & MAP_PRIVATE) && !(flags & MAP_SHARED))
@@ -216,6 +319,16 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
 void *mmap64(void *addr, size_t len, int prot, int flags, int fd, off_t off) { return mmap(addr, len, prot, flags, fd, off); }
 
 int munmap(void *addr, size_t len) {
+  uint64_t a = (uint64_t)addr, e = a + len;
+  if (ncov && len && in_cover(a, e)) {
+    /* a packed part stays mapped (lean may open it again); a file of lean's gives its place back to the pack */
+    pthread_mutex_lock(&mu);
+    int r = 0;
+    if (any(repl, a, e) && (r = syscall(SYS_munmap, addr, len)) == 0)
+      sys_mmap(addr, (len + 4095) & ~4095UL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_NORESERVE, pack_fd, a);
+    pthread_mutex_unlock(&mu);
+    return r;
+  }
   if (mapped && len) { /* forget slots this touches, so they are never taken as still mapped */
     uint64_t s = (uint64_t)addr / SLOT, t = ((uint64_t)addr + len - 1) / SLOT;
     if (t < (1UL << 26)) {
@@ -246,8 +359,8 @@ __attribute__((destructor)) static void stats(void) {
   const char *p = getenv("RAH_PACK_STATS");
   if (!p || !(n_served + n_kernel)) return;
   char b[200];
-  int n = snprintf(b, sizeof b, "rah_pack pid %d: %ld parts from the pack, %ld from files, %ld slot maps\n", getpid(),
-                   n_served, n_kernel, n_maps);
+  int n = snprintf(b, sizeof b, "rah_pack pid %d: %ld parts from the pack, %ld from files, %ld slot maps, %d cover maps\n",
+                   getpid(), n_served, n_kernel, n_maps, ncov);
   int fd = syscall(SYS_openat, AT_FDCWD, p, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd >= 0) { if (syscall(SYS_write, fd, b, n) < 0) {} syscall(SYS_close, fd); }
 }

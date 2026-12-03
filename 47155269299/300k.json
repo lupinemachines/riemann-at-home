@@ -14,7 +14,7 @@
     "cores": 128
   },
   "started": "2026-12-03T16:51:10Z",
-  "recorded": "2026-12-03T17:00:37Z",
+  "recorded": "2026-12-03T17:04:42Z",
   "busy_seconds": 560,
   "modules_compiled": 803,
   "bitmap_b64": "H4sIAAAAAAACA/v/n/aAHQAeG9rWZQAAAA==",
@@ -25,7 +25,11 @@
     "Classical.choice",
     "Quot.sound"
   ],
-  "final": false,
+  "final": true,
   "display_name": "lupine.sh",
+  "export_sha256": "baf221c81749bf4bcbd6cd56238adfb4e8e780c38ef92d6a7ab458d57df36fc1",
+  "export_bytes": 4485867644,
+  "export_exporter": "lean4export v4.35.0",
+  "export_fast_exit": true,
   "build_engine": "graph"
 }
